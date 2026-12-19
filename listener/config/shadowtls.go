@@ -9,6 +9,7 @@ type ShadowTLS struct {
 	HandshakeForServerName map[string]ShadowTLSHandshakeOptions
 	StrictMode             bool
 	WildcardSNI            string
+	ListenerName           string
 }
 
 type ShadowTLSUser struct {

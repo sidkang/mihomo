@@ -14,6 +14,7 @@ import (
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/internal/infra"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/jls"
 	"github.com/metacubex/mihomo/listener/reality"
@@ -34,6 +35,7 @@ import (
 
 type Listener struct {
 	closed     bool
+	inName     string
 	config     LC.TrojanServer
 	listeners  []net.Listener
 	keys       map[[trojan.KeyLength]byte]string
@@ -76,7 +78,8 @@ func New(config LC.TrojanServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 			return nil, err
 		}
 	}
-	sl = &Listener{false, config, nil, keys, pickCipher, h}
+	inName := infra.ListenerNameFromAdditions(additions...)
+	sl = &Listener{false, inName, config, nil, keys, pickCipher, h}
 
 	httpServer := http.Server{
 		IdleTimeout: 30 * time.Second,
@@ -140,12 +143,14 @@ func New(config LC.TrojanServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 		return nil, errors.New("security modes are mutually exclusive: " + strings.Join(securityModes, ", "))
 	}
 	if config.RealityConfig.PrivateKey != "" {
+		config.RealityConfig.ListenerName = inName
 		realityBuilder, err = config.RealityConfig.Build(tunnel)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if config.ShadowTLS.Enable {
+		config.ShadowTLS.ListenerName = inName
 		shadowTLSBuilder, err = shadowtls.New(config.ShadowTLS, tunnel)
 		if err != nil {
 			return nil, err
@@ -269,16 +274,21 @@ func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 		conn = l.pickCipher.StreamConn(conn)
 	}
 
+	inName := l.inName
+	if inName == "" {
+		inName = infra.ListenerNameFromAdditions(additions...)
+	}
+
 	var key [trojan.KeyLength]byte
 	if _, err := io.ReadFull(conn, key[:]); err != nil {
-		//log.Warnln("read key error: %s", err.Error())
+		// Do not record transport-level disconnects/EOF before key verification as auth failures.
 		return
 	}
 
 	if user, ok := l.keys[key]; ok {
 		additions = append(additions, inbound.WithInUser(user))
 	} else {
-		//log.Warnln("no such key")
+		infra.RecordAuthFail(inName, "trojan", conn.RemoteAddr(), "bad_key")
 		return
 	}
 

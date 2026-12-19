@@ -11,6 +11,7 @@ import (
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/internal/infra"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/jls"
 	"github.com/metacubex/mihomo/listener/reality"
@@ -165,6 +166,7 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		return nil, errors.New(tcpOnlySecurityMode + " only supports TCP transports")
 	}
 	if config.RealityConfig.PrivateKey != "" {
+		config.RealityConfig.ListenerName = infra.ListenerNameFromAdditions(additions...)
 		realityBuilder, err = config.RealityConfig.Build(tunnel)
 		if err != nil {
 			return nil, err
@@ -184,6 +186,7 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		h.Tunnel = tlsMirrorBuilder.WrapTunnel(tunnel)
 	}
 	if config.ShadowTLS.Enable {
+		config.ShadowTLS.ListenerName = infra.ListenerNameFromAdditions(additions...)
 		shadowTLSBuilder, err = shadowtls.New(config.ShadowTLS, tunnel)
 		if err != nil {
 			return nil, err

@@ -2,11 +2,13 @@ package shadowtls
 
 import (
 	"context"
+	"errors"
 	"net"
 	"runtime/debug"
 
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/internal/infra"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/inner"
 	"github.com/metacubex/mihomo/log"
@@ -14,7 +16,8 @@ import (
 )
 
 type Builder struct {
-	config *shadowtls.ServerConfig
+	config       *shadowtls.ServerConfig
+	listenerName string
 }
 
 func New(config LC.ShadowTLS, tunnel C.Tunnel) (*Builder, error) {
@@ -58,12 +61,19 @@ func New(config LC.ShadowTLS, tunnel C.Tunnel) (*Builder, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Builder{config: serverConfig}, nil
+	return &Builder{config: serverConfig, listenerName: config.ListenerName}, nil
 }
 
 func (b Builder) NewListener(listener net.Listener) net.Listener {
 	return N.NewHandleContextListener(context.Background(), listener, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
-		return shadowtls.Server(ctx, conn, b.config)
+		c, err := shadowtls.Server(ctx, conn, b.config)
+		if err != nil {
+			if errors.Is(err, shadowtls.ErrUnauthenticatedFallback) {
+				infra.RecordFallback(b.listenerName, "shadowtls", conn.RemoteAddr())
+			}
+			return nil, err
+		}
+		return c, nil
 	}, func(a any) {
 		stack := debug.Stack()
 		log.Errorln("shadowtls server panic: %s\n%s", a, stack)

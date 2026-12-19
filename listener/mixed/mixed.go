@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	N "github.com/metacubex/mihomo/common/net"
@@ -11,6 +13,7 @@ import (
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/internal/infra"
 	authStore "github.com/metacubex/mihomo/listener/auth"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/http"
@@ -24,9 +27,11 @@ import (
 )
 
 type Listener struct {
-	listener net.Listener
-	addr     string
-	closed   bool
+	listener  net.Listener
+	addr      string
+	closed    atomic.Bool
+	closeCh   chan struct{}
+	closeOnce sync.Once
 }
 
 // RawAddress implements C.Listener
@@ -41,7 +46,12 @@ func (l *Listener) Address() string {
 
 // Close implements C.Listener
 func (l *Listener) Close() error {
-	l.closed = true
+	l.closed.Store(true)
+	l.closeOnce.Do(func() {
+		if l.closeCh != nil {
+			close(l.closeCh)
+		}
+	})
 	return l.listener.Close()
 }
 
@@ -103,6 +113,7 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 		if tlsConfig.ClientAuth != tls.NoClientCert {
 			return nil, errors.New("client-auth is unavailable in reality")
 		}
+		config.RealityConfig.ListenerName = infra.ListenerNameFromAdditions(additions...)
 		realityBuilder, err = config.RealityConfig.Build(tunnel)
 		if err != nil {
 			return nil, err
@@ -118,34 +129,41 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 	ml := &Listener{
 		listener: l,
 		addr:     config.Listen,
+		closeCh:  make(chan struct{}),
+	}
+	socksOpts := socks.HandleOptions{
+		DisableUDP:   config.DisableUDP,
+		ListenConfig: lc,
+		CloseCh:      ml.closeCh,
 	}
 	go func() {
 		for {
 			c, err := ml.listener.Accept()
 			if err != nil {
-				if ml.closed {
+				if ml.closed.Load() {
 					break
 				}
 				continue
 			}
 			store := config.AuthStore
+			connOpts := socksOpts
 			if isDefault || store == authStore.Default { // only apply on default listener
 				if !inbound.IsRemoteAddrDisAllowed(c.RemoteAddr()) {
 					_ = c.Close()
 					continue
 				}
 				if inbound.SkipAuthRemoteAddr(c.RemoteAddr()) {
-					store = authStore.Nil
+					connOpts.AllowAnonymous = true
 				}
 			}
-			go handleConn(c, tunnel, store, additions...)
+			go handleConn(c, tunnel, store, connOpts, additions...)
 		}
 	}()
 
 	return ml, nil
 }
 
-func handleConn(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
+func handleConn(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, socksOpts socks.HandleOptions, additions ...inbound.Addition) {
 	bufConn := N.NewBufferedConn(conn)
 	head, err := bufConn.Peek(1)
 	if err != nil {
@@ -155,10 +173,10 @@ func handleConn(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions 
 
 	switch head[0] {
 	case socks4.Version:
-		socks.HandleSocks4(bufConn, tunnel, store, additions...)
+		socks.HandleSocks4WithOptions(bufConn, tunnel, store, socksOpts, additions...)
 	case socks5.Version:
-		socks.HandleSocks5(bufConn, tunnel, store, additions...)
+		socks.HandleSocks5WithOptions(bufConn, tunnel, store, socksOpts, additions...)
 	default:
-		http.HandleConn(bufConn, tunnel, store, additions...)
+		http.HandleConnWithOptions(bufConn, tunnel, store, socksOpts.AllowAnonymous, additions...)
 	}
 }

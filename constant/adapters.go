@@ -308,8 +308,22 @@ func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {
 	return &packetAdapter{
 		packet,
 		metadata,
-		packet.LocalAddr().String(),
+		packetNATKey(packet.LocalAddr().String(), metadata),
 	}
+}
+
+func packetNATKey(localAddr string, metadata *Metadata) string {
+	if metadata == nil || metadata.Type == TPROXY {
+		return localAddr
+	}
+	if metadata.InName == "" && metadata.InPort == 0 && !metadata.InIP.IsValid() {
+		return localAddr
+	}
+	var inIP string
+	if metadata.InIP.IsValid() {
+		inIP = metadata.InIP.Unmap().String()
+	}
+	return fmt.Sprintf("%s/%s:%d/%s", metadata.InName, inIP, metadata.InPort, localAddr)
 }
 
 type WriteBack interface {

@@ -2,13 +2,18 @@ package sing_shadowsocks
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
+	"sync/atomic"
+	"syscall"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/sockopt"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/internal/infra"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/jls"
 	"github.com/metacubex/mihomo/listener/restls"
@@ -33,11 +38,38 @@ import (
 
 type Listener struct {
 	closed       bool
+	inName       string
 	config       LC.ShadowsocksServer
 	listeners    []net.Listener
 	udpListeners []net.PacketConn
 	service      shadowsocks.Service
 	simpleObfs   func(net.Conn) net.Conn
+}
+
+type ssAuthStateKey struct{}
+
+type ssAuthTrackingHandler struct {
+	*sing.ListenerHandler
+}
+
+func (h *ssAuthTrackingHandler) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
+	if flag, ok := ctx.Value(ssAuthStateKey{}).(*atomic.Bool); ok && flag != nil {
+		flag.Store(true)
+	}
+	return h.ListenerHandler.NewConnection(ctx, conn, metadata)
+}
+
+type firstByteTrackerConn struct {
+	net.Conn
+	hasRead atomic.Bool
+}
+
+func (c *firstByteTrackerConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.hasRead.Store(true)
+	}
+	return n, err
 }
 
 var _listener *Listener
@@ -67,16 +99,18 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 		return nil, err
 	}
 
-	sl = &Listener{}
+	inName := infra.ListenerNameFromAdditions(additions...)
+	sl = &Listener{inName: inName}
 	sl.config = config
+	trackedHandler := &ssAuthTrackingHandler{ListenerHandler: h}
 
 	switch {
 	case config.Cipher == shadowsocks.MethodNone:
-		sl.service = shadowsocks.NewNoneService(udpTimeout, h)
+		sl.service = shadowsocks.NewNoneService(udpTimeout, trackedHandler)
 	case common.Contains(shadowaead.List, config.Cipher):
-		sl.service, err = shadowaead.NewService(config.Cipher, nil, config.Password, udpTimeout, h)
+		sl.service, err = shadowaead.NewService(config.Cipher, nil, config.Password, udpTimeout, trackedHandler)
 	case common.Contains(shadowaead_2022.List, config.Cipher):
-		sl.service, err = shadowaead_2022.NewServiceWithPassword(config.Cipher, config.Password, udpTimeout, h, ntp.Now)
+		sl.service, err = shadowaead_2022.NewServiceWithPassword(config.Cipher, config.Password, udpTimeout, trackedHandler, ntp.Now)
 	default:
 		err = fmt.Errorf("shadowsocks: unsupported method: %s", config.Cipher)
 		return embedSS.New(config, lc, tunnel, additions...)
@@ -101,6 +135,7 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 
 	var shadowTLSBuilder *shadowtls.Builder
 	if config.ShadowTLS.Enable {
+		config.ShadowTLS.ListenerName = inName
 		shadowTLSBuilder, err = shadowtls.New(config.ShadowTLS, tunnel)
 		if err != nil {
 			return nil, err
@@ -273,18 +308,36 @@ func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 	if l.simpleObfs != nil {
 		conn = l.simpleObfs(conn)
 	}
+	var authed atomic.Bool
 	ctx := sing.WithAdditions(context.TODO(), additions...)
+	ctx = context.WithValue(ctx, ssAuthStateKey{}, &authed)
 	if loaded {
 		ctx = auth.ContextWithUser(ctx, user)
 	}
-	err := l.service.NewConnection(ctx, conn, M.Metadata{
+	trackedConn := &firstByteTrackerConn{Conn: conn}
+	err := l.service.NewConnection(ctx, trackedConn, M.Metadata{
 		Protocol: "shadowsocks",
 		Source:   M.SocksaddrFromNet(conn.RemoteAddr()),
 	})
 	if err != nil {
+		if !authed.Load() && l.config.Cipher != shadowsocks.MethodNone && trackedConn.hasRead.Load() && !isTransportDisconnectErr(err) {
+			inName := l.inName
+			if inName == "" {
+				inName = infra.ListenerNameFromAdditions(additions...)
+			}
+			infra.RecordAuthFail(inName, "shadowsocks", conn.RemoteAddr(), "aead_fail")
+		}
 		_ = conn.Close()
 		return
 	}
+}
+
+func isTransportDisconnectErr(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, shadowaead.ErrBadHeader) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func HandleShadowSocks(conn net.Conn, tunnel C.Tunnel, additions ...inbound.Addition) bool {

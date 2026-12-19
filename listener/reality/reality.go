@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/internal/infra"
 	"github.com/metacubex/mihomo/listener/inner"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
@@ -32,6 +34,7 @@ type Config struct {
 
 	LimitFallbackUpload   LimitFallback
 	LimitFallbackDownload LimitFallback
+	ListenerName          string
 }
 
 func (c Config) Build(tunnel C.Tunnel) (*Builder, error) {
@@ -80,17 +83,21 @@ func (c Config) Build(tunnel C.Tunnel) (*Builder, error) {
 	realityConfig.LimitFallbackUpload = c.LimitFallbackUpload
 	realityConfig.LimitFallbackDownload = c.LimitFallbackDownload
 
-	return &Builder{realityConfig}, nil
+	return &Builder{realityConfig: realityConfig, listenerName: c.ListenerName}, nil
 }
 
 type Builder struct {
 	realityConfig *utls.RealityConfig
+	listenerName  string
 }
 
 func (b Builder) NewListener(l net.Listener) net.Listener {
 	return N.NewHandleContextListener(context.Background(), l, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
 		c, err := utls.RealityServer(ctx, conn, b.realityConfig)
 		if err != nil {
+			if strings.HasPrefix(err.Error(), "REALITY: processed invalid connection") {
+				infra.RecordFallback(b.listenerName, "reality", conn.RemoteAddr())
+			}
 			return nil, err
 		}
 		// Due to low implementation quality, the reality server intercepted half-close and caused memory leaks.

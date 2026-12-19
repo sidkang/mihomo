@@ -7,7 +7,7 @@ import (
 
 type AuthUser struct {
 	Username string `inbound:"username"`
-	Password string `inbound:"password"`
+	Password string `inbound:"password,omitempty"`
 }
 
 type AuthUsers []AuthUser

@@ -10,6 +10,7 @@ type AuthServer struct {
 	Enable         bool
 	Listen         string
 	AuthStore      auth.AuthStore
+	DisableUDP     bool
 	Certificate    string
 	PrivateKey     string
 	ClientAuthType string

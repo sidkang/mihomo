@@ -107,6 +107,17 @@ type User struct {
 
 // ServerHandshake fast-tracks SOCKS initialization to get target address to connect on server side.
 func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (addr Addr, command Command, user string, err error) {
+	return ServerHandshakeWithOptions(rw, authenticator, false, nil)
+}
+
+// ServerHandshakeWithOptions performs SOCKS5 server negotiation with optional
+// passwordless (PLEN==0) username auth, anonymous fallback, and custom UDP ASSOCIATE binding.
+func ServerHandshakeWithOptions(
+	rw net.Conn,
+	authenticator auth.Authenticator,
+	allowAnonymous bool,
+	onUDPAssociate func(user string) (net.Addr, error),
+) (addr Addr, command Command, user string, err error) {
 	// Read RFC 1928 for request and reply structure and sizes.
 	buf := make([]byte, MaxAddrLen)
 	// read VER, NMETHODS, METHODS
@@ -118,59 +129,82 @@ func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (addr Addr, 
 		return
 	}
 
-	if nmethods == 1 && buf[0] == 0x02 /* will use password */ && authenticator == nil {
+	methods := buf[:nmethods]
+	if nmethods == 1 && methods[0] == 0x02 /* will use password */ && authenticator == nil {
 		authenticator = auth.AlwaysValid
 	}
 
 	// write VER METHOD
 	if authenticator != nil {
-		if _, err = rw.Write([]byte{5, 2}); err != nil {
-			return
-		}
+		hasPassAuth := bytes.IndexByte(methods, 0x02) >= 0
+		hasNoAuth := bytes.IndexByte(methods, 0x00) >= 0
 
-		// Get header
-		header := make([]byte, 2)
-		if _, err = io.ReadFull(rw, header); err != nil {
-			return
-		}
+		switch {
+		case hasPassAuth:
+			if _, err = rw.Write([]byte{5, 2}); err != nil {
+				return
+			}
 
-		authBuf := make([]byte, MaxAuthLen)
-		// Get username
-		userLen := int(header[1])
-		if userLen <= 0 {
-			rw.Write([]byte{1, 1})
+			// Get subnegotiation header: VER, ULEN
+			header := make([]byte, 2)
+			if _, err = io.ReadFull(rw, header); err != nil {
+				return
+			}
+			if header[0] != 1 {
+				_, _ = rw.Write([]byte{1, 1})
+				err = ErrAuth
+				return
+			}
+
+			authBuf := make([]byte, MaxAuthLen)
+			// Get username
+			userLen := int(header[1])
+			if userLen > 0 {
+				if _, err = io.ReadFull(rw, authBuf[:userLen]); err != nil {
+					return
+				}
+				user = string(authBuf[:userLen])
+			}
+
+			// Get password (PLEN == 0 is allowed for passwordless user selection)
+			if _, err = io.ReadFull(rw, header[:1]); err != nil {
+				return
+			}
+			passLen := int(header[0])
+			pass := ""
+			if passLen > 0 {
+				if _, err = io.ReadFull(rw, authBuf[:passLen]); err != nil {
+					return
+				}
+				pass = string(authBuf[:passLen])
+			}
+
+			if userLen == 0 {
+				if allowAnonymous && passLen == 0 {
+					user = ""
+				} else {
+					_, _ = rw.Write([]byte{1, 1})
+					err = ErrAuth
+					return
+				}
+			} else if ok := authenticator.Verify(user, pass); !ok {
+				_, _ = rw.Write([]byte{1, 1})
+				err = ErrAuth
+				return
+			}
+
+			// Response auth state
+			if _, err = rw.Write([]byte{1, 0}); err != nil {
+				return
+			}
+		case allowAnonymous && hasNoAuth:
+			if _, err = rw.Write([]byte{5, 0}); err != nil {
+				return
+			}
+			user = ""
+		default:
+			_, _ = rw.Write([]byte{5, 0xff})
 			err = ErrAuth
-			return
-		}
-		if _, err = io.ReadFull(rw, authBuf[:userLen]); err != nil {
-			return
-		}
-		user = string(authBuf[:userLen])
-
-		// Get password
-		if _, err = rw.Read(header[:1]); err != nil {
-			return
-		}
-		passLen := int(header[0])
-		if passLen <= 0 {
-			rw.Write([]byte{1, 1})
-			err = ErrAuth
-			return
-		}
-		if _, err = io.ReadFull(rw, authBuf[:passLen]); err != nil {
-			return
-		}
-		pass := string(authBuf[:passLen])
-
-		// Verify
-		if ok := authenticator.Verify(string(user), string(pass)); !ok {
-			rw.Write([]byte{1, 1})
-			err = ErrAuth
-			return
-		}
-
-		// Response auth state
-		if _, err = rw.Write([]byte{1, 0}); err != nil {
 			return
 		}
 	} else {
@@ -191,13 +225,34 @@ func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (addr Addr, 
 	}
 
 	switch command {
-	case CmdConnect, CmdUDPAssociate:
+	case CmdConnect:
 		// Acquire server listened address info
 		localAddr := ParseAddrToSocksAddr(rw.LocalAddr())
 		if localAddr == nil {
 			err = ErrAddressNotSupported
 		} else {
 			// write VER REP RSV ATYP BND.ADDR BND.PORT
+			_, err = rw.Write(bytes.Join([][]byte{{5, 0, 0}, localAddr}, []byte{}))
+		}
+	case CmdUDPAssociate:
+		var bnd net.Addr
+		if onUDPAssociate != nil {
+			bnd, err = onUDPAssociate(user)
+			if err != nil {
+				rep := byte(ErrGeneralFailure)
+				if errors.Is(err, ErrCommandNotSupported) {
+					rep = byte(ErrCommandNotSupported)
+				}
+				_, _ = rw.Write([]byte{5, rep, 0, 1, 0, 0, 0, 0, 0, 0})
+				return
+			}
+		} else {
+			bnd = rw.LocalAddr()
+		}
+		localAddr := ParseAddrToSocksAddr(bnd)
+		if localAddr == nil {
+			err = ErrAddressNotSupported
+		} else {
 			_, err = rw.Write(bytes.Join([][]byte{{5, 0, 0}, localAddr}, []byte{}))
 		}
 	case CmdBind:

@@ -10,6 +10,7 @@ import (
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/internal/infra"
 )
 
 type Base struct {
@@ -31,6 +32,11 @@ func NewBase(options *BaseOption) (*Base, error) {
 	ports, err := utils.NewUnsignedRanges[uint16](options.Port)
 	if err != nil {
 		return nil, err
+	}
+	if options.ProxyProtocol {
+		if _, err := infra.ParseTrustedPrefixes(options.ProxyProtocolTrusted); err != nil {
+			return nil, err
+		}
 	}
 	return &Base{
 		name:         options.Name(),
@@ -90,12 +96,17 @@ func (b *Base) ListenConfig() C.InboundListenConfig {
 var _ C.InboundListener = (*Base)(nil)
 
 type BaseOption struct {
-	NameStr      string `inbound:"name"`
-	Listen       string `inbound:"listen,omitempty"`
-	Port         string `inbound:"port,omitempty"`
-	SpecialRules string `inbound:"rule,omitempty"`
-	SpecialProxy string `inbound:"proxy,omitempty"`
-	RoutingMark  int    `inbound:"routing-mark,omitempty"`
+	NameStr              string   `inbound:"name"`
+	Listen               string   `inbound:"listen,omitempty"`
+	Port                 string   `inbound:"port,omitempty"`
+	SpecialRules         string   `inbound:"rule,omitempty"`
+	SpecialProxy         string   `inbound:"proxy,omitempty"`
+	RoutingMark          int      `inbound:"routing-mark,omitempty"`
+	ProxyProtocol        bool     `inbound:"proxy-protocol,omitempty"`
+	ProxyProtocolTrusted []string `inbound:"proxy-protocol-trusted,omitempty"`
+	AuthBanFailures      int      `inbound:"auth-ban-failures,omitempty"`
+	AuthBanWindow        int      `inbound:"auth-ban-window,omitempty"`
+	AuthBanDuration      int      `inbound:"auth-ban-duration,omitempty"`
 
 	//
 	// The following parameters are used internally, assign value by the structure decoder are disallowed
@@ -125,7 +136,7 @@ func (o BaseOption) ListenConfig() C.InboundListenConfig {
 	}
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(o.RoutingMark)
-	return lc
+	return infra.WrapListenConfig(lc, o.NameStr, o.ProxyProtocol, o.ProxyProtocolTrusted, o.AuthBanFailures, o.AuthBanWindow, o.AuthBanDuration)
 }
 
 var _ C.InboundConfig = (*BaseOption)(nil)

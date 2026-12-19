@@ -15,18 +15,22 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/internal/infra"
 
 	"golang.org/x/net/publicsuffix"
 )
 
 type LoadBalanceOption struct {
-	Strategy string `group:"strategy,omitempty"`
-	HashKey  string `group:"hash-key,omitempty"`
+	Strategy string         `group:"strategy,omitempty"`
+	HashKey  string         `group:"hash-key,omitempty"`
+	Weights  map[string]int `group:"weights,omitempty"`
 }
 
 type LoadBalance struct {
 	*GroupBase
 	disableUDP     bool
+	strategy       string
+	weights        *infra.WeightTable
 	strategyFn     strategyFn
 	testUrl        string
 	expectedStatus string
@@ -250,6 +254,67 @@ func strategyStickySessions(url string, keyOf keyFn) strategyFn {
 	}
 }
 
+func strategyWeighted(url string, table *infra.WeightTable, emptyFallback C.Proxy) strategyFn {
+	return func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy {
+		if len(proxies) == 0 {
+			return emptyFallback
+		}
+
+		names := make([]string, len(proxies))
+		for i, proxy := range proxies {
+			names[i] = proxy.Name()
+		}
+		allWeights := table.ResolveWeights(names)
+
+		aliveWeights := make([]int, len(proxies))
+		for i, proxy := range proxies {
+			if allWeights[i] > 0 && proxy.AliveForTestUrl(url) {
+				aliveWeights[i] = allWeights[i]
+			}
+		}
+		if idx := infra.PickWeightedIndex(aliveWeights); idx >= 0 {
+			return proxies[idx]
+		}
+
+		if idx := infra.PickWeightedIndex(allWeights); idx >= 0 {
+			return proxies[idx]
+		}
+
+		return emptyFallback
+	}
+}
+
+// IsWeighted reports whether this LoadBalance group uses the weighted strategy.
+func (lb *LoadBalance) IsWeighted() bool {
+	return lb.weights != nil
+}
+
+// Weights returns the effective weight of each member proxy, or nil if not weighted.
+func (lb *LoadBalance) Weights() map[string]int {
+	if lb.weights == nil {
+		return nil
+	}
+	proxies := lb.GetProxies(false)
+	names := make([]string, len(proxies))
+	for i, p := range proxies {
+		names[i] = p.Name()
+	}
+	return lb.weights.Snapshot(names)
+}
+
+// SetWeights validates and atomically updates member weights without disturbing active connections.
+func (lb *LoadBalance) SetWeights(weights map[string]int) error {
+	if lb.weights == nil {
+		return errors.New("load-balance strategy is not weighted")
+	}
+	proxies := lb.GetProxies(false)
+	valid := make(map[string]struct{}, len(proxies))
+	for _, p := range proxies {
+		valid[p.Name()] = struct{}{}
+	}
+	return lb.weights.Set(weights, valid)
+}
+
 // Unwrap implements C.ProxyAdapter
 func (lb *LoadBalance) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	proxies := lb.GetProxies(touch)
@@ -262,7 +327,7 @@ func (lb *LoadBalance) MarshalJSON() ([]byte, error) {
 	for _, proxy := range lb.GetProxies(false) {
 		all = append(all, proxy.Name())
 	}
-	return json.Marshal(map[string]any{
+	payload := map[string]any{
 		"type":           lb.Type().String(),
 		"all":            all,
 		"testUrl":        lb.testUrl,
@@ -270,7 +335,14 @@ func (lb *LoadBalance) MarshalJSON() ([]byte, error) {
 		"hidden":         lb.Hidden(),
 		"icon":           lb.Icon(),
 		"emptyFallback":  lb.EmptyFallback().Name(),
-	})
+	}
+	if lb.strategy != "" {
+		payload["strategy"] = lb.strategy
+	}
+	if lb.IsWeighted() {
+		payload["weights"] = lb.Weights()
+	}
+	return json.Marshal(payload)
 }
 
 func (lb *LoadBalance) Providers() []P.ProxyProvider {
@@ -287,6 +359,7 @@ func (lb *LoadBalance) Now() string {
 
 func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (lb *LoadBalance, err error) {
 	var strategyFn strategyFn
+	var weightTable *infra.WeightTable
 	withKey, err := hashKey(loadBalanceOption.HashKey)
 	if err != nil {
 		return nil, err
@@ -303,6 +376,18 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
 		strategyFn = strategyRoundRobin(option.URL)
 	case "sticky-sessions":
 		strategyFn = strategyStickySessions(option.URL, withKey(getKeyWithSrcAndDst))
+	case "weighted":
+		if loadBalanceOption.HashKey != "" {
+			return nil, fmt.Errorf("%w: weighted does not hash", errHashKey)
+		}
+		if emptyFallback != nil && (emptyFallback.Type() == C.Direct || emptyFallback.Type() == C.Compatible) {
+			return nil, fmt.Errorf("weighted strategy forbids fail-open empty-fallback %q", emptyFallback.Name())
+		}
+		weightTable, err = infra.NewWeightTable(loadBalanceOption.Weights)
+		if err != nil {
+			return nil, err
+		}
+		strategyFn = strategyWeighted(option.URL, weightTable, emptyFallback)
 	default:
 		return nil, fmt.Errorf("%w: %s", errStrategy, loadBalanceOption.Strategy)
 	}
@@ -320,6 +405,8 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
 		}),
+		strategy:       loadBalanceOption.Strategy,
+		weights:        weightTable,
 		strategyFn:     strategyFn,
 		disableUDP:     option.DisableUDP,
 		testUrl:        option.URL,

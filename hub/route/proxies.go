@@ -30,6 +30,7 @@ func proxyRouter() http.Handler {
 		r.Get("/", getProxy)
 		r.Get("/delay", getProxyDelay)
 		r.Put("/", updateProxy)
+		r.Put("/weights", updateProxyWeights)
 		r.Delete("/", unfixedProxy)
 	})
 	return r
@@ -157,4 +158,31 @@ func unfixedProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	render.Status(r, http.StatusBadRequest)
 	render.JSON(w, r, ErrBadRequest)
+}
+
+func updateProxyWeights(w http.ResponseWriter, r *http.Request) {
+	req := struct {
+		Weights map[string]int `json:"weights"`
+	}{}
+	if err := render.DecodeJSON(r.Body, &req); err != nil || req.Weights == nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, ErrBadRequest)
+		return
+	}
+
+	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
+	lb, ok := proxy.Adapter().(*outboundgroup.LoadBalance)
+	if !ok || !lb.IsWeighted() {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError("Must be a weighted LoadBalance"))
+		return
+	}
+
+	if err := lb.SetWeights(req.Weights); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError(fmt.Sprintf("Weights update error: %s", err.Error())))
+		return
+	}
+
+	render.NoContent(w, r)
 }

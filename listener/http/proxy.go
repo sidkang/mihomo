@@ -12,6 +12,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/auth"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/internal/infra"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/http"
@@ -32,6 +33,10 @@ func (b *bodyWrapper) Read(p []byte) (n int, err error) {
 }
 
 func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
+	HandleConnWithOptions(c, tunnel, store, false, additions...)
+}
+
+func HandleConnWithOptions(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, allowAnonymous bool, additions ...inbound.Addition) {
 	additions = append(additions, inbound.Placeholder) // Add a placeholder for InUser
 	inUserIdx := len(additions) - 1
 	client := newClient(c, tunnel, additions)
@@ -58,9 +63,14 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 
 		keepAlive := strings.TrimSpace(strings.ToLower(request.Header.Get("Proxy-Connection"))) == "keep-alive"
 
-		resp, user := authenticate(request, authenticator) // always call authenticate function to get user
+		resp, user := authenticate(request, authenticator, allowAnonymous) // always call authenticate function to get user
 		if resp == nil {
 			trusted = true
+		} else {
+			trusted = false
+			if resp.StatusCode == http.StatusForbidden {
+				infra.RecordAuthFail(infra.ListenerNameFromAdditions(additions...), "http", conn.RemoteAddr(), "bad_auth")
+			}
 		}
 		additions[inUserIdx] = inbound.WithInUser(user)
 
@@ -150,21 +160,38 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 	_ = conn.Close()
 }
 
-func authenticate(request *http.Request, authenticator auth.Authenticator) (resp *http.Response, user string) {
-	credential := parseBasicProxyAuthorization(request)
-	if credential == "" && authenticator != nil {
-		resp = responseWith(request, http.StatusProxyAuthRequired)
-		resp.Header.Set("Proxy-Authenticate", "Basic")
-		return
+func authenticate(request *http.Request, authenticator auth.Authenticator, allowAnonymous bool) (resp *http.Response, user string) {
+	authHeaders := request.Header.Values("Proxy-Authorization")
+	if len(authHeaders) == 0 {
+		if authenticator != nil && !allowAnonymous {
+			resp = responseWith(request, http.StatusProxyAuthRequired)
+			resp.Header.Set("Proxy-Authenticate", "Basic")
+			return
+		}
+		return nil, ""
+	}
+	credential := ""
+	if len(authHeaders) == 1 {
+		credential = parseBasicProxyAuthorization(request)
+	}
+	if credential == "" {
+		if authenticator == nil {
+			return nil, ""
+		}
+		log.Infoln("Auth failed from %s", request.RemoteAddr)
+		return responseWith(request, http.StatusForbidden), ""
 	}
 	user, pass, err := decodeBasicProxyAuthorization(credential)
+	if err == nil && allowAnonymous && user == "" && pass == "" {
+		return nil, ""
+	}
 	authed := authenticator == nil || (err == nil && authenticator.Verify(user, pass))
 	if !authed {
 		log.Infoln("Auth failed from %s", request.RemoteAddr)
 		return responseWith(request, http.StatusForbidden), user
 	}
 	log.Debugln("Auth success from %s -> %s", request.RemoteAddr, user)
-	return
+	return nil, user
 }
 
 func responseWith(request *http.Request, statusCode int) *http.Response {

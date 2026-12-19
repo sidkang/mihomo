@@ -11,6 +11,7 @@ import (
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/internal/infra"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/jls"
 	"github.com/metacubex/mihomo/listener/reality"
@@ -32,6 +33,7 @@ import (
 
 type Listener struct {
 	closed     bool
+	inName     string
 	config     LC.VlessServer
 	listeners  []net.Listener
 	service    *Service[string]
@@ -67,7 +69,8 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			return it.Flow
 		}))
 
-	sl = &Listener{config: config, service: service}
+	inName := infra.ListenerNameFromAdditions(additions...)
+	sl = &Listener{inName: inName, config: config, service: service}
 
 	sl.decryption, err = encryption.NewServer(config.Decryption)
 	if err != nil {
@@ -144,12 +147,14 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		return nil, errors.New("security modes are mutually exclusive: " + strings.Join(securityModes, ", "))
 	}
 	if config.RealityConfig.PrivateKey != "" {
+		config.RealityConfig.ListenerName = inName
 		realityBuilder, err = config.RealityConfig.Build(tunnel)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if config.ShadowTLS.Enable {
+		config.ShadowTLS.ListenerName = inName
 		shadowTLSBuilder, err = shadowtls.New(config.ShadowTLS, tunnel)
 		if err != nil {
 			return nil, err
@@ -340,6 +345,18 @@ func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 		Source:   metadata.SocksaddrFromNet(conn.RemoteAddr()),
 	})
 	if err != nil {
+		inName := l.inName
+		if inName == "" {
+			inName = infra.ListenerNameFromAdditions(additions...)
+		}
+		switch {
+		case errors.Is(err, errBadVersion):
+			infra.RecordAuthFail(inName, "vless", conn.RemoteAddr(), "bad_version")
+		case errors.Is(err, errBadUUID):
+			infra.RecordAuthFail(inName, "vless", conn.RemoteAddr(), "bad_uuid")
+		case errors.Is(err, errBadFlow):
+			infra.RecordAuthFail(inName, "vless", conn.RemoteAddr(), "bad_flow")
+		}
 		_ = conn.Close()
 		return
 	}

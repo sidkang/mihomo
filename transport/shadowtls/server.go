@@ -18,7 +18,10 @@ import (
 	"github.com/metacubex/mihomo/log"
 )
 
-var ErrFallbackCompleted = errors.New("shadow-tls: connection relayed to fallback")
+var (
+	ErrFallbackCompleted       = errors.New("shadow-tls: connection relayed to fallback")
+	ErrUnauthenticatedFallback = fmt.Errorf("unauthenticated: %w", ErrFallbackCompleted)
+)
 
 type WildcardSNI int
 
@@ -176,7 +179,7 @@ func (s *ServerConfig) serverV2(ctx context.Context, conn net.Conn) (net.Conn, s
 		if relayErr := joinCopyErrors(clientCopyErr, serverCopyErr); relayErr != nil {
 			return nil, "", relayErr
 		}
-		return nil, "", ErrFallbackCompleted
+		return nil, "", ErrUnauthenticatedFallback
 	}
 	_ = handshakeConn.Close()
 	<-serverCopyDone
@@ -196,7 +199,11 @@ func (s *ServerConfig) serverV3(ctx context.Context, conn net.Conn) (net.Conn, s
 	handshakeConfig := s.selectV3Handshake(serverName, authErr == nil)
 	if authErr != nil {
 		log.Warnln("[ShadowTLS] client hello verify failed: %v", authErr)
-		return nil, "", s.relayFallback(ctx, conn, clientHello, handshakeConfig)
+		if err := s.relayFallback(ctx, conn, clientHello, handshakeConfig); errors.Is(err, ErrFallbackCompleted) {
+			return nil, "", ErrUnauthenticatedFallback
+		} else {
+			return nil, "", err
+		}
 	}
 	log.Debugln("[ShadowTLS] client hello verify success")
 

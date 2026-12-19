@@ -5,6 +5,8 @@ package sing_vless
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 
@@ -53,28 +55,38 @@ func (s *Service[T]) UpdateUsers(userList []T, userUUIDList []string, userFlowLi
 	s.userFlow = userFlowMap
 }
 
+var (
+	errBadVersion = errors.New("bad_version")
+	errBadUUID    = errors.New("bad_uuid")
+	errBadFlow    = errors.New("bad_flow")
+	errBadHeader  = errors.New("bad_header")
+)
+
 var _ N.TCPConnectionHandler = (*Service[int])(nil)
 
 func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
 	var version uint8
 	err := binary.Read(conn, binary.BigEndian, &version)
 	if err != nil {
-		return err
+		if errors.Is(err, io.EOF) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", errBadHeader, err)
 	}
 	if version != vless.Version {
-		return E.New("unknown version: ", version)
+		return fmt.Errorf("%w: unknown version: %d", errBadVersion, version)
 	}
 
 	var requestUUID [16]byte
 	_, err = io.ReadFull(conn, requestUUID[:])
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errBadHeader, err)
 	}
 
 	var addonsLen uint8
 	err = binary.Read(conn, binary.BigEndian, &addonsLen)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errBadHeader, err)
 	}
 
 	var addons vless.Addons
@@ -82,32 +94,32 @@ func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, metadata 
 		addonsBytes := make([]byte, addonsLen)
 		_, err = io.ReadFull(conn, addonsBytes)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errBadHeader, err)
 		}
 
 		err = proto.Unmarshal(addonsBytes, &addons)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errBadHeader, err)
 		}
 	}
 
 	var command byte
 	err = binary.Read(conn, binary.BigEndian, &command)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errBadHeader, err)
 	}
 
 	var destination M.Socksaddr
 	if command != vless.CommandMux {
 		destination, err = vmess.AddressSerializer.ReadAddrPort(conn)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errBadHeader, err)
 		}
 	}
 
 	user, loaded := s.userMap[requestUUID]
 	if !loaded {
-		return E.New("unknown UUID: ", uuid.FromBytesOrNil(requestUUID[:]))
+		return fmt.Errorf("%w: unknown UUID: %s", errBadUUID, uuid.FromBytesOrNil(requestUUID[:]))
 	}
 	ctx = auth.ContextWithUser(ctx, user)
 	metadata.Destination = destination
@@ -115,7 +127,7 @@ func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, metadata 
 	userFlow := s.userFlow[user]
 	requestFlow := addons.Flow
 	if requestFlow != userFlow && requestFlow != "" {
-		return E.New("flow mismatch: expected ", flowName(userFlow), ", but got ", flowName(requestFlow))
+		return fmt.Errorf("%w: flow mismatch: expected %s, but got %s", errBadFlow, flowName(userFlow), flowName(requestFlow))
 	}
 
 	responseConn := &serverConn{ExtendedConn: bufio.NewExtendedConn(conn)}
@@ -128,7 +140,7 @@ func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, metadata 
 	case "":
 		conn = responseConn
 	default:
-		return E.New("unknown flow: ", requestFlow)
+		return fmt.Errorf("%w: unknown flow: %s", errBadFlow, requestFlow)
 	}
 	switch command {
 	case vless.CommandTCP:
@@ -141,7 +153,7 @@ func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, metadata 
 	case vless.CommandMux:
 		return vmess.HandleMuxConnection(ctx, conn, metadata, s.handler)
 	default:
-		return E.New("unknown command: ", command)
+		return fmt.Errorf("%w: unknown command: %d", errBadHeader, command)
 	}
 }
 

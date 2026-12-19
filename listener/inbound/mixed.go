@@ -70,6 +70,7 @@ func (m *Mixed) Listen(tunnel C.Tunnel) error {
 			Enable:         true,
 			Listen:         addr,
 			AuthStore:      m.config.Users.GetAuthStore(),
+			DisableUDP:     !m.udp,
 			Certificate:    m.config.Certificate,
 			PrivateKey:     m.config.PrivateKey,
 			ClientAuthType: m.config.ClientAuthType,
@@ -82,7 +83,7 @@ func (m *Mixed) Listen(tunnel C.Tunnel) error {
 			return err
 		}
 		m.l = append(m.l, l)
-		if m.udp {
+		if m.udp && len(m.config.Users) == 0 {
 			lUDP, err := socks.NewUDPWithConfig(config, lc, tunnel, m.Additions()...)
 			if err != nil {
 				return err

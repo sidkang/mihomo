@@ -90,6 +90,7 @@ func (s *Socks) Listen(tunnel C.Tunnel) error {
 			Enable:         true,
 			Listen:         addr,
 			AuthStore:      s.config.Users.GetAuthStore(),
+			DisableUDP:     !s.udp,
 			Certificate:    s.config.Certificate,
 			PrivateKey:     s.config.PrivateKey,
 			ClientAuthType: s.config.ClientAuthType,
@@ -102,7 +103,7 @@ func (s *Socks) Listen(tunnel C.Tunnel) error {
 			return err
 		}
 		s.stl = append(s.stl, stl)
-		if s.udp {
+		if s.udp && len(s.config.Users) == 0 {
 			sul, err := socks.NewUDPWithConfig(config, lc, tunnel, s.Additions()...)
 			if err != nil {
 				return err

@@ -72,7 +72,14 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 	groupName := groupOption.Name
 
 	if groupOption.EmptyFallback == "" {
-		groupOption.EmptyFallback = "COMPATIBLE"
+		if groupOption.Type == "load-balance" {
+			if strategy, ok := config["strategy"].(string); ok && strategy == "weighted" {
+				groupOption.EmptyFallback = "REJECT"
+			}
+		}
+		if groupOption.EmptyFallback == "" {
+			groupOption.EmptyFallback = "COMPATIBLE"
+		}
 	}
 	emptyFallback, ok := proxyMap[groupOption.EmptyFallback]
 	if !ok {
